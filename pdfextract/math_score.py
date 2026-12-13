@@ -1,9 +1,8 @@
-"""Heuristic score for math-like OCR/raw text spans."""
+"""Score the strongest expression in a text item for math OCR routing."""
 
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Iterable
 
 
@@ -13,47 +12,51 @@ MATH_FONTS = {
     "XitsMath", "Latin Modern Math", "AsanaMath", "MTMI", "MTSYN",
 }
 
-LATEX_RE = re.compile(r"\\(?:frac|sum|int|sqrt|alpha|beta|gamma|theta|lambda|mu|sigma|pi|infty|left|right)\b")
-VAR_OP_RE = re.compile(r"[A-Za-zα-ωΑ-Ω0-9][\s]*(?:=|≈|≠|≤|≥|[+\-*/^_<>])[\s]*[A-Za-zα-ωΑ-Ω0-9(]")
-FUNC_RE = re.compile(r"\b(?:sin|cos|tan|log|ln|exp|lim|Pr|Var|Cov|E)\s*[\[(]")
-SUBSUP_RE = re.compile(r"(?:[A-Za-zα-ωΑ-Ω][_^][A-Za-z0-9]+|[A-Za-zα-ωΑ-Ω][⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉])")
-MONEY_DATE_RE = re.compile(r"^\s*(?:\$?\d{1,4}(?:[.,/:-]\d{1,4})+|\$[\d,]+(?:\.\d+)?)\s*$")
+# A prose item may contain a real equation alongside a URL or inline code.
+NON_MATH_SPANS = re.compile(r"https?://\S+|\bwww\.\S+|`[^`\n]+`", re.IGNORECASE)
+LATEX = re.compile(
+    r"\\(?:frac|dfrac|tfrac|sqrt|sum|prod|int|infty|alpha|beta|gamma|theta|lambda|mu|sigma|pi)\b"
+    r"|\\\(.+?\\\)|\\\[.+?\\\]"
+)
+DOLLAR_EXPRESSION = re.compile(r"\$(?=\S)([^$\n]+?)(?<=\S)\$(?!\d)")
+VARIABLE = r"[A-Za-zα-ωΑ-Ωµ]"
+NUMBER = r"(?:\d+(?:\.\d+)?|\.\d+)"
+SCRIPT = rf"(?:[_^](?:\{{[\w+−-]+\}}|[+−-]?\d+|{VARIABLE})|[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]+)"
+ATOM = rf"(?:{NUMBER}{VARIABLE}?|{VARIABLE})(?:{SCRIPT})?"
+ARGUMENTS = rf"\s*{ATOM}(?:\s*[,|+*/−-]\s*{ATOM})*\s*"
+GROUP = rf"(?:{VARIABLE}\s*)?(?:\({ARGUMENTS}\)|\[{ARGUMENTS}\])"
+# Juxtaposition denotes multiplication in expressions such as y=mx+b and E=mc².
+PRODUCT = rf"[a-z]{{2}}(?:{SCRIPT}|(?=\s*[+*/−-]\s*{ATOM}(?!\w)))"
+# Both operands must be complete tokens. A substring of an identifier is not a variable.
+RELATION = re.compile(
+    rf"(?<![\w.])(?:{ATOM}|{GROUP})\s*(?:=|<=?|>=?|≤|≥|≠|≈|∝|∈|∉)\s*"
+    rf"[+−-]?\s*(?:{ATOM}|{GROUP}|{PRODUCT})(?!\w)"
+)
+ARITHMETIC = re.compile(rf"(?<!\w){ATOM}\s*[+*×÷−±]\s*{ATOM}(?!\w)")
+SPACED_DIFFERENCE = re.compile(rf"(?<!\w){VARIABLE}\s+-\s+{ATOM}(?!\w)")
+DELIMITED_ARITHMETIC = re.compile(rf"{ATOM}(?:\s*[-/+*]\s*{ATOM})*")
+POWER = re.compile(rf"(?<!\w){VARIABLE}{SCRIPT}(?!\w)")
+SYMBOLIC = re.compile(
+    rf"[∫∑∏√∂∇]\s*(?:{VARIABLE}|\d|[(_{{∞])|"
+    rf"(?<!\w)(?:{ATOM}|\))\s*[∩∪⊆⊂∉∈→]\s*(?:{ATOM}(?!\w)|[\[(∞])"
+)
+FUNCTION = re.compile(rf"\b(?:sin|cos|tan|log|ln|exp|lim|Pr|Var|Cov|E)\s*[(\[]\s*(?:{ATOM}(?!\w)|\|)")
 
 
 def mathematics_score(text: str, font_names: Iterable[str] = ()) -> float:
-    """Return 0..1 score that a text span is mathematical notation."""
-
-    s = (text or "").strip()
-    if not s:
-        return 0.0
-
-    score = 0.0
-    compact = re.sub(r"\s+", "", s)
-
-    if MONEY_DATE_RE.match(s):
-        score -= 0.35
-    if any(font in MATH_FONTS for font in font_names):
-        score += 0.30
-    if "$" in s or r"\(" in s or r"\[" in s or LATEX_RE.search(s):
-        score += 0.45
-    if VAR_OP_RE.search(s):
-        score += 0.35
-    if FUNC_RE.search(s):
-        score += 0.20
-    if SUBSUP_RE.search(s):
-        score += 0.20
-
-    math_symbols = sum(unicodedata.category(ch) == "Sm" for ch in s)
-    greek = sum("\u0370" <= ch <= "\u03ff" for ch in s)
-    one_char_tokens = len(re.findall(r"\b[A-Za-zα-ωΑ-Ω]\b", s))
-
-    score += min(0.35, math_symbols * 0.08)
-    score += min(0.25, greek * 0.06)
-    score += min(0.20, one_char_tokens * 0.04)
-
-    if len(compact) <= 2 and math_symbols == 0 and not greek:
-        score -= 0.25
-    if re.search(r"[A-Za-z]{8,}", compact) and math_symbols == 0:
-        score -= 0.20
-
-    return round(max(0.0, min(1.0, score)), 3)
+    """Return an evidence score, not a probability. Repetition does not raise it."""
+    text = NON_MATH_SPANS.sub(" ", text or "")
+    if LATEX.search(text):
+        return 1.0
+    if SYMBOLIC.search(text) or RELATION.search(text):
+        return 0.95
+    if ARITHMETIC.search(text) or SPACED_DIFFERENCE.search(text) or FUNCTION.search(text):
+        return 0.85
+    if POWER.search(text):
+        return 0.8
+    # Prices may also occur in pairs. Require a complete expression inside.
+    if any(DELIMITED_ARITHMETIC.fullmatch(match[1]) for match in DOLLAR_EXPRESSION.finditer(text)):
+        return 0.8
+    if any(font in MATH_FONTS for font in font_names) and re.fullmatch(ATOM, text.strip()):
+        return 0.75
+    return 0.0

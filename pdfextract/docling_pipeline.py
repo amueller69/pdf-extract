@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import gc
 import json
+import re
 import sys
-import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
+
 
 try:
     import torch
@@ -36,6 +38,7 @@ from docling_core.types.doc import (
 )
 
 from .config import ExtractConfig, OutputMode
+from .progress import activity, log_progress
 from .math_score import mathematics_score
 from .models import BBox, OcrLine, PageRef, RunRequest, RunResult
 
@@ -44,17 +47,31 @@ class KeepBackendPdfPipeline(StandardPdfPipeline):
     """Keep page backends alive for later crop rendering."""
 
     def _init_models(self) -> None:
-        super()._init_models()
+        with activity("Load Docling models"):
+            super()._init_models()
         self.keep_backend = True
+
+    def _build_document(self, conv_res: Any) -> Any:
+        total = len(self._get_expected_page_nos(conv_res))
+        with activity("Analyze layout", total, "pages") as advance:
+            self._page_progress = advance
+            try:
+                return super()._build_document(conv_res)
+            finally:
+                self._page_progress = None
+
+    def _release_page_resources(self, item: Any) -> None:
+        super()._release_page_resources(item)
+        advance = self._page_progress
+        if advance is not None and not item.is_failed and not item.error and item.payload is not None:
+            advance(detail=f"last: p. {item.page_no}")
+
+    def _assemble_document(self, conv_res: Any) -> Any:
+        with activity("Assemble reading order"):
+            return super()._assemble_document(conv_res)
 
     def _unload(self, conv_res: Any) -> None:
         pass
-
-
-def log_progress(step: str, message: str) -> None:
-    """Print a concise, immediately visible progress update."""
-
-    print(f"[{step}] {message}", flush=True)
 
 
 def enum_value(value: Any) -> Any:
@@ -367,12 +384,27 @@ def build_hybrid_markdown(doc: Any, candidates: list[dict[str, Any]]) -> str:
         if self_ref:
             replacements[str(self_ref)] = replacement
 
+    notes_by_page = defaultdict(list)
+    for item in doc.texts:
+        if item.label == DocItemLabel.FOOTNOTE and item.prov:
+            note = replacements.get(str(item.self_ref)) or item.text
+            if note.strip():
+                notes_by_page[item.prov[0].page_no].append(note.strip())
+
+    if not replacements and not notes_by_page:
+        return doc.export_to_markdown(page_break_placeholder="\n\n<!-- Page Break -->\n\n")
+
     page_chunks = []
     for page_no in sorted(getattr(doc, "pages", {}).keys()):
+        if not replacements:
+            # Docling's default export labels omit footnotes.
+            body = doc.export_to_markdown(page_no=page_no)
+            page_chunks.append(append_page_notes(body, notes_by_page[page_no], page_no))
+            continue
         chunks = []
         for item, _level in doc.iterate_items(page_no=page_no):
             self_ref = str(getattr(item, "self_ref", ""))
-            if self_ref in skipped_refs:
+            if self_ref in skipped_refs or item.label == DocItemLabel.FOOTNOTE:
                 continue
 
             replacement = replacements.get(self_ref)
@@ -383,9 +415,31 @@ def build_hybrid_markdown(doc: Any, candidates: list[dict[str, Any]]) -> str:
             rendered = render_item_markdown(item, doc)
             if rendered:
                 chunks.append(rendered)
-        page_chunks.append("\n\n".join(chunks).strip())
+        page_chunks.append(append_page_notes("\n\n".join(chunks).strip(), notes_by_page[page_no], page_no))
 
     return "\n\n\n<!-- Page Break -->\n\n\n".join(page_chunks).strip()
+
+
+def append_page_notes(body: str, notes: list[str], page_no: int) -> str:
+    """Link unique sentence-end markers; keep unmatched notes visibly separate."""
+    entries = []
+    numbered = [re.match(r"^(\d{1,4})[.)]?\s+(.+)$", note, re.DOTALL) for note in notes]
+    numbers = [match[1] for match in numbered if match]
+    for note, match in zip(notes, numbered):
+        if match and numbers.count(match[1]) == 1:
+            number, content = match.groups()
+            marker = re.compile(
+                rf"(?<=[.!?])(?<!\d\.)(?<!\bp\.)(?<!\bpp\.)(?<!\bfig\.)(?<!\bno\.)"
+                rf"[^\S\n]*{number}(?=\s|$)",
+                re.IGNORECASE,
+            )
+            if len(list(marker.finditer(body))) == 1:
+                ref = f"[^p{page_no}-{number}]"
+                body = marker.sub(lambda _: ref, body, count=1)
+                entries.append(f"{ref}: " + content.replace("\n", "\n    "))
+                continue
+        entries.append("> **Footnote** " + note.replace("\n", "\n> "))
+    return "\n\n".join([body, *entries]).strip()
 
 
 def bbox_from_list(values: list[float] | None) -> BBox | None:
@@ -681,7 +735,7 @@ def json_safe_candidates(candidates: list[dict[str, Any]]) -> list[dict[str, Any
 def math_route_for_item(item: Any, page: Any, level: int, threshold: float) -> dict[str, Any] | None:
     """Return a Surya route candidate for math-like Docling text items."""
 
-    if not isinstance(item, TextItem):
+    if not isinstance(item, TextItem) or item.label == DocItemLabel.CODE:
         return None
 
     text = getattr(item, "text", "") or ""
@@ -1078,13 +1132,11 @@ class DoclingHybridPipeline:
         self.config = config or ExtractConfig()
 
     def run(self, request: RunRequest) -> RunResult:
-        started = time.monotonic()
-        log_progress("start", f"input PDF: {request.input_pdf}")
+        # The ROCm loader writes directly to the terminal during initialization.
+        log_progress("gpu", "Initializing GPU")
         self.require_gpu()
-        log_progress("docling", "analyzing document layout")
         result = self.convert(request)
         doc = result.document
-        log_progress("docling", f"layout complete: {len(getattr(result, 'pages', []) or [])} pages")
         math_route_plan: list[dict[str, Any]] = []
         try:
             report, math_route_plan = self.build_report(
@@ -1093,13 +1145,8 @@ class DoclingHybridPipeline:
                 doc=doc,
             )
             if request.markdown_out is not None:
-                log_progress("text", "assembling Markdown")
-                if report["math_routing"]["surya_crops_run"]:
+                with activity("Assemble Markdown"):
                     markdown = build_hybrid_markdown(doc, math_route_plan)
-                else:
-                    markdown = doc.export_to_markdown(
-                        page_break_placeholder="\n\n<!-- Page Break -->\n\n",
-                    )
                 request.markdown_out.parent.mkdir(parents=True, exist_ok=True)
                 request.markdown_out.write_text(markdown, encoding="utf-8")
                 log_progress("text", f"wrote Markdown: {request.markdown_out}")
@@ -1131,7 +1178,6 @@ class DoclingHybridPipeline:
                 log_progress("pdf", f"wrote OCR PDF: {request.pdf_out}")
             if request.json_out:
                 log_progress("json", f"wrote JSON: {request.json_out}")
-            log_progress("done", f"completed in {time.monotonic() - started:.1f}s")
             return RunResult(
                 markdown_out=request.markdown_out,
                 pdf_out=request.pdf_out,
@@ -1161,6 +1207,9 @@ class DoclingHybridPipeline:
 
         docling = self.config.docling
         options = PdfPipelineOptions()
+        # Keep ROCm inference eager: Docling's compiled layout path requires
+        # matching Python development headers for Triton's runtime helper.
+        options.layout_options.engine_options.compile_model = False
         options.do_ocr = docling.do_ocr
         options.do_table_structure = docling.do_tables
         options.do_formula_enrichment = docling.do_formulas
@@ -1197,25 +1246,30 @@ class DoclingHybridPipeline:
     def build_report(self, request: RunRequest, result: Any, doc: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Build the current Docling-only JSON payload."""
 
-        math_route_plan = build_math_route_plan(
-            doc=doc,
-            conv_res=result,
-            threshold=self.config.docling.math_threshold,
-            formula_zone_gap=self.config.docling.formula_zone_gap,
-        )
-        log_progress("route", f"found {len(math_route_plan)} math candidates")
+        with activity("Identify math regions"):
+            math_route_plan = build_math_route_plan(
+                doc=doc,
+                conv_res=result,
+                threshold=self.config.docling.math_threshold,
+                formula_zone_gap=self.config.docling.formula_zone_gap,
+            )
+        log_progress("route", f"math regions selected: {len(math_route_plan)}")
+        for candidate in math_route_plan[:3]:
+            reason = "layout formula" if candidate["label"] == "formula_zone" else "math-like text"
+            preview = " ".join(candidate["text_preview"].split())[:90]
+            log_progress("route", f"page {candidate['page']} ({reason}): {preview}")
         detection_crop_scale = self.config.docling.crop_detection_dpi / 72.0
         recognition_crop_scale = self.config.docling.crop_recognition_dpi / 72.0
         if math_route_plan:
-            log_progress("crop", f"rendering {len(math_route_plan)} candidate regions")
-        prepare_math_crop_images(
-            conv_res=result,
-            candidates=math_route_plan,
-            detection_scale=detection_crop_scale,
-            recognition_scale=recognition_crop_scale,
-            expansion_factor=self.config.docling.crop_expansion,
-            debug_crops_dir=request.crops_dir if request.save_crops else None,
-        )
+            with activity(f"Render math crops ({len(math_route_plan)})"):
+                prepare_math_crop_images(
+                    conv_res=result,
+                    candidates=math_route_plan,
+                    detection_scale=detection_crop_scale,
+                    recognition_scale=recognition_crop_scale,
+                    expansion_factor=self.config.docling.crop_expansion,
+                    debug_crops_dir=request.crops_dir if request.save_crops else None,
+                )
         surya_batches: list[dict[str, Any]] = []
         run_surya = (
             self.config.surya.enabled_for_math_crops
@@ -1247,6 +1301,8 @@ class DoclingHybridPipeline:
             "candidates": json_safe_candidates(math_route_plan),
         }
 
+        with activity("Collect page structure"):
+            pages = build_page_records(doc)
         payload = {
             "source": str(request.input_pdf),
             "page_range": list(parse_page_range(request.pages)),
@@ -1257,7 +1313,7 @@ class DoclingHybridPipeline:
             else None,
             "workflow": "docling-hybrid",
             "math_routing": math_routing,
-            "pages": build_page_records(doc),
+            "pages": pages,
         }
         if request.debug:
             payload["docling_debug"] = build_docling_debug_records(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import Enum
 
@@ -87,3 +88,14 @@ class ExtractConfig:
     docling: DoclingDefaults = DoclingDefaults()
     surya: SuryaDefaults = SuryaDefaults()
     rewrite: RewriteDefaults = RewriteDefaults()
+
+
+def set_surya_env_defaults(config: ExtractConfig) -> None:
+    """Set runtime defaults before importing PyTorch, Docling, or Surya."""
+
+    surya = config.surya
+    os.environ.setdefault("DETECTOR_BATCH_SIZE", str(surya.detector_batch_size))
+    os.environ.setdefault("RECOGNITION_BATCH_SIZE", str(surya.recognition_batch_size))
+    os.environ.setdefault("TORCH_DEVICE", surya.torch_device)
+    os.environ.setdefault("MIOPEN_FIND_MODE", surya.miopen_find_mode)
+    os.environ.setdefault("PYTORCH_TUNABLEOP_ENABLED", surya.pytorch_tunableop_enabled)

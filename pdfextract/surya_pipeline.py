@@ -5,7 +5,6 @@ from __future__ import annotations
 import gc
 import html
 import json
-import os
 import re
 import tempfile
 import time
@@ -14,24 +13,14 @@ from typing import Any
 
 from PIL import Image
 
-from .config import ExtractConfig, OutputMode
+from .config import ExtractConfig, OutputMode, set_surya_env_defaults
 from .models import RunRequest, RunResult
+from .progress import activity, console, log_progress
 
 
 BLOCK_MATH_RE = re.compile(r'<math\s+display=["\']block["\']\s*>(.*?)</math>', re.DOTALL)
 INLINE_MATH_RE = re.compile(r"<math\s*>(.*?)</math>", re.DOTALL)
 ITALIC_RE = re.compile(r"<i>(.*?)</i>", re.DOTALL)
-
-
-def set_surya_env_defaults(config: ExtractConfig) -> None:
-    """Set conservative Surya/PyTorch defaults before importing Surya models."""
-
-    surya = config.surya
-    os.environ.setdefault("DETECTOR_BATCH_SIZE", str(surya.detector_batch_size))
-    os.environ.setdefault("RECOGNITION_BATCH_SIZE", str(surya.recognition_batch_size))
-    os.environ.setdefault("TORCH_DEVICE", surya.torch_device)
-    os.environ.setdefault("MIOPEN_FIND_MODE", surya.miopen_find_mode)
-    os.environ.setdefault("PYTORCH_TUNABLEOP_ENABLED", surya.pytorch_tunableop_enabled)
 
 
 def cleanup_gpu_memory() -> None:
@@ -281,17 +270,21 @@ class SuryaSession:
     def __enter__(self) -> "SuryaSession":
         set_surya_env_defaults(self.config)
 
-        from surya.common.surya.schema import TaskNames
-        from surya.detection import DetectionPredictor
-        from surya.foundation import FoundationPredictor
-        from surya.recognition import RecognitionPredictor
+        with activity("Load Surya OCR models"):
+            from surya.common.surya.schema import TaskNames
+            from surya.detection import DetectionPredictor
+            from surya.foundation import FoundationPredictor
+            from surya.recognition import RecognitionPredictor
 
-        self.task_names = TaskNames
-        start = time.monotonic()
-        self.foundation_predictor = FoundationPredictor()
-        self.detection_predictor = DetectionPredictor()
-        self.recognition_predictor = RecognitionPredictor(self.foundation_predictor)
-        self.model_seconds = time.monotonic() - start
+            self.task_names = TaskNames
+            start = time.monotonic()
+            self.foundation_predictor = FoundationPredictor()
+            self.detection_predictor = DetectionPredictor()
+            self.recognition_predictor = RecognitionPredictor(self.foundation_predictor)
+            self.model_seconds = time.monotonic() - start
+        if not console.is_terminal or console.is_dumb_terminal:
+            self.detection_predictor.disable_tqdm = True
+            self.recognition_predictor.disable_tqdm = True
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
@@ -458,11 +451,14 @@ class SuryaCropRecognizer:
                 )
                 for mode in ("image", "pdf")
             ]
+            completed = 0
             for input_mode, mode_candidates in grouped_candidates:
                 if not mode_candidates:
                     continue
                 for batch in chunk_list(mode_candidates, self.config.surya.crop_batch_size):
                     batch_index += 1
+                    pages = ", ".join(str(n) for n in sorted({c["page"] for c in batch}))
+                    log_progress("ocr", f"Regions {completed + 1}–{completed + len(batch)} of {len(crop_candidates)} · pages {pages}")
                     try:
                         start = time.monotonic()
                         if input_mode == "pdf":
@@ -484,6 +480,7 @@ class SuryaCropRecognizer:
                                 3,
                             )
 
+                        completed += len(predictions)
                         batch_records.append(
                             {
                                 "batch_index": batch_index,
@@ -505,33 +502,32 @@ class SuryaFullPagePipeline:
         self.config = config or ExtractConfig()
 
     def run(self, request: RunRequest) -> RunResult:
+        log_progress("gpu", "Initializing GPU")
         self.require_gpu()
         page_count = self.page_count(request.input_pdf)
         page_indexes = parse_page_selection(request.pages, page_count)
         chunks = chunk_list(page_indexes, self.config.surya.page_chunk_size)
-        print(
-            f"[plan] {len(page_indexes)} pages in {len(chunks)} chunks of up to "
-            f"{self.config.surya.page_chunk_size} pages",
-            flush=True,
-        )
+        log_progress("ocr", f"Pages selected: {len(page_indexes)} · batches: {len(chunks)}")
 
         all_predictions: list[dict[str, Any]] = []
         chunk_records: list[dict[str, Any]] = []
         with SuryaSession(self.config) as session:
-            for chunk in chunks:
+            for index, chunk in enumerate(chunks, 1):
+                log_progress("ocr", f"Batch {index}/{len(chunks)} · pages {page_labels(chunk)}")
                 predictions, records = self.run_chunk_with_retry(
                     session=session,
                     pdf_path=request.input_pdf,
                     page_indexes=chunk,
                 )
                 all_predictions.extend(predictions)
+                log_progress("ocr", f"{len(all_predictions)}/{len(page_indexes)} pages recognized")
                 chunk_records.extend(records)
 
         if request.markdown_out is not None:
             markdown = predictions_to_markdown(all_predictions, page_indexes)
             request.markdown_out.parent.mkdir(parents=True, exist_ok=True)
             request.markdown_out.write_text(markdown.rstrip() + "\n", encoding="utf-8")
-            print(f"Wrote Markdown: {request.markdown_out}", flush=True)
+            log_progress("text", f"Wrote Markdown: {request.markdown_out}")
 
         rewrite_summary = None
         if request.pdf_out is not None:
@@ -544,7 +540,7 @@ class SuryaFullPagePipeline:
                 predictions_by_page=predictions_by_page,
                 config=self.config,
             ).rewrite(policy=request.rewrite_policy)
-            print(f"Wrote OCR PDF: {request.pdf_out}", flush=True)
+            log_progress("pdf", f"Wrote OCR PDF: {request.pdf_out}")
 
         report = {
             "workflow": "surya-full",
@@ -578,7 +574,7 @@ class SuryaFullPagePipeline:
                 json_dumps(payload),
                 encoding="utf-8",
             )
-            print(f"Wrote JSON: {request.json_out}", flush=True)
+            log_progress("json", f"Wrote JSON: {request.json_out}")
 
         return RunResult(
             markdown_out=request.markdown_out,
@@ -617,24 +613,17 @@ class SuryaFullPagePipeline:
         """Run one page chunk, retrying OOM failures as single pages."""
 
         start = time.monotonic()
-        print(
-            f"[surya] pages {page_labels(page_indexes)}: "
-            f"recognition_batch_size={self.config.surya.recognition_batch_size}",
-            flush=True,
-        )
         try:
             predictions, timings = session.recognize_pdf_pages(pdf_path, page_indexes)
         except RuntimeError as error:
             cleanup_gpu_memory()
             if len(page_indexes) == 1 or not is_oom_error(error):
                 raise
-            print(
-                f"[surya] pages {page_labels(page_indexes)}: OOM, retrying as single pages",
-                flush=True,
-            )
+            log_progress("retry", f"GPU memory limit on pages {page_labels(page_indexes)} · retrying one page at a time")
             combined_predictions: list[dict[str, Any]] = []
             combined_records: list[dict[str, Any]] = []
             for page_index in page_indexes:
+                log_progress("ocr", f"Retrying page {page_index + 1}")
                 page_predictions, page_records = self.run_chunk_with_retry(
                     session=session,
                     pdf_path=pdf_path,
@@ -645,15 +634,6 @@ class SuryaFullPagePipeline:
             return combined_predictions, combined_records
 
         seconds = time.monotonic() - start
-        print(
-            f"[surya] pages {page_labels(page_indexes)}: completed in {seconds:.1f}s "
-            f"(load {timings['lowres_load_seconds']:.1f}s/"
-            f"{timings['highres_load_seconds']:.1f}s, "
-            f"predict {timings['prediction_seconds']:.1f}s, "
-            f"serialize {timings['serialization_seconds']:.1f}s, "
-            f"cleanup {timings['cleanup_seconds']:.1f}s)",
-            flush=True,
-        )
         return predictions, [
             {
                 "page_indexes": page_indexes,

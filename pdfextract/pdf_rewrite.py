@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import math
 from pathlib import Path
-import time
 from typing import Any
 
 from .config import ExtractConfig, RewritePolicy
+from .progress import activity
 from .models import OcrLine
 from .surya_pipeline import normalize_surya_markup
 
@@ -21,24 +20,6 @@ except ImportError:  # pragma: no cover - only needed for PDF rewriting.
 FULL_PAGE_IMAGE_THRESHOLD = 0.80
 HIGH_IMAGE_COVERAGE_THRESHOLD = 0.65
 MIN_TEXT_CHARS = 8
-
-
-def log_progress(step: str, message: str) -> None:
-    """Print a concise, immediately visible progress update."""
-
-    print(f"[{step}] {message}", flush=True)
-
-
-def progress_interval(total: int) -> int:
-    """Report about every 5%, but never more often than every 25 pages."""
-
-    return max(25, math.ceil(total / 20))
-
-
-def should_report_progress(completed: int, total: int) -> bool:
-    """Return whether a sparse page-progress update is due."""
-
-    return completed == total or completed % progress_interval(total) == 0
 
 
 @dataclass(frozen=True)
@@ -105,7 +86,12 @@ class PdfPageClassifier:
         self.doc = doc
 
     def classify_all(self, policy: RewritePolicy) -> list[PageClassification]:
-        return [self.classify_page(page_index, policy) for page_index in range(len(self.doc))]
+        classifications = []
+        with activity("Inspect PDF text layers", len(self.doc), "pages") as advance:
+            for index in range(len(self.doc)):
+                classifications.append(self.classify_page(index, policy))
+                advance(detail=f"last: p. {index + 1}")
+        return classifications
 
     def classify_page(self, page_index: int, policy: RewritePolicy) -> PageClassification:
         page = self.doc[page_index]
@@ -227,57 +213,47 @@ class FullPageSuryaPdfRewriter:
         self.config = config or ExtractConfig()
 
     def rewrite(self, policy: RewritePolicy) -> RewriteSummary:
-        started = time.monotonic()
         doc = self.fitz.open(self.input_pdf)
         try:
-            log_progress("pdf", f"inspecting {len(doc)} pages for text-layer rewrite")
             classifications = PdfPageClassifier(doc).classify_all(policy=policy)
             target_total = sum(
                 classification.page_index in self.predictions_by_page
                 for classification in classifications
             )
-            log_progress("pdf", f"rewriting {target_total} pages")
             page_actions: dict[str, int] = {}
             page_classes: dict[str, int] = {}
-            completed = 0
 
-            for classification in classifications:
-                page_classes[classification.class_name] = (
-                    page_classes.get(classification.class_name, 0) + 1
-                )
+            with activity("Write PDF text layers", target_total, "pages") as advance:
+                for classification in classifications:
+                    page_classes[classification.class_name] = (
+                        page_classes.get(classification.class_name, 0) + 1
+                    )
 
-                prediction = self.predictions_by_page.get(classification.page_index)
-                if prediction is None:
-                    continue
-                completed += 1
-                if classification.action == "preserve":
+                    prediction = self.predictions_by_page.get(classification.page_index)
+                    if prediction is None:
+                        continue
+                    if classification.action == "preserve":
+                        page_actions[classification.action] = (
+                            page_actions.get(classification.action, 0) + 1
+                        )
+                        advance(detail=f"preserved p. {classification.page_index + 1}")
+                        continue
+
                     page_actions[classification.action] = (
                         page_actions.get(classification.action, 0) + 1
                     )
-                    if should_report_progress(completed, target_total):
-                        log_progress("pdf", f"rewritten {completed}/{target_total} pages")
-                    continue
+                    self.rewrite_page(doc, classification, prediction)
+                    advance(detail=f"last: p. {classification.page_index + 1}")
 
-                page_actions[classification.action] = (
-                    page_actions.get(classification.action, 0) + 1
+            with activity("Save and compress PDF"):
+                doc.save(
+                    self.output_pdf,
+                    garbage=4,
+                    deflate=True,
+                    deflate_images=True,
+                    deflate_fonts=True,
+                    use_objstms=1,
                 )
-                self.rewrite_page(doc, classification, prediction)
-                if should_report_progress(completed, target_total):
-                    log_progress("pdf", f"rewritten {completed}/{target_total} pages")
-
-            log_progress("pdf", f"saving and compressing: {self.output_pdf}")
-            doc.save(
-                self.output_pdf,
-                garbage=4,
-                deflate=True,
-                deflate_images=True,
-                deflate_fonts=True,
-                use_objstms=1,
-            )
-            log_progress(
-                "pdf",
-                f"save complete in {time.monotonic() - started:.1f}s",
-            )
         finally:
             doc.close()
 
@@ -450,56 +426,46 @@ class OcrLinePdfRewriter(FullPageSuryaPdfRewriter):
             self.lines_by_page.setdefault(line.page.page_no - 1, []).append(line)
 
     def rewrite(self, policy: RewritePolicy) -> RewriteSummary:
-        started = time.monotonic()
         doc = self.fitz.open(self.input_pdf)
         try:
-            log_progress("pdf", f"inspecting {len(doc)} pages for text-layer rewrite")
             classifications = PdfPageClassifier(doc).classify_all(policy=policy)
             target_total = sum(
                 classification.page_index in self.lines_by_page
                 for classification in classifications
             )
-            log_progress("pdf", f"rewriting {target_total} pages")
             page_actions: dict[str, int] = {}
             page_classes: dict[str, int] = {}
-            completed = 0
 
-            for classification in classifications:
-                page_classes[classification.class_name] = (
-                    page_classes.get(classification.class_name, 0) + 1
-                )
-                lines = self.lines_by_page.get(classification.page_index)
-                if not lines:
-                    continue
-                completed += 1
-                if classification.action == "preserve":
+            with activity("Write PDF text layers", target_total, "pages") as advance:
+                for classification in classifications:
+                    page_classes[classification.class_name] = (
+                        page_classes.get(classification.class_name, 0) + 1
+                    )
+                    lines = self.lines_by_page.get(classification.page_index)
+                    if not lines:
+                        continue
+                    if classification.action == "preserve":
+                        page_actions[classification.action] = (
+                            page_actions.get(classification.action, 0) + 1
+                        )
+                        advance(detail=f"preserved p. {classification.page_index + 1}")
+                        continue
+
                     page_actions[classification.action] = (
                         page_actions.get(classification.action, 0) + 1
                     )
-                    if should_report_progress(completed, target_total):
-                        log_progress("pdf", f"rewritten {completed}/{target_total} pages")
-                    continue
+                    self.rewrite_line_page(doc, classification, lines)
+                    advance(detail=f"last: p. {classification.page_index + 1}")
 
-                page_actions[classification.action] = (
-                    page_actions.get(classification.action, 0) + 1
+            with activity("Save and compress PDF"):
+                doc.save(
+                    self.output_pdf,
+                    garbage=4,
+                    deflate=True,
+                    deflate_images=True,
+                    deflate_fonts=True,
+                    use_objstms=1,
                 )
-                self.rewrite_line_page(doc, classification, lines)
-                if should_report_progress(completed, target_total):
-                    log_progress("pdf", f"rewritten {completed}/{target_total} pages")
-
-            log_progress("pdf", f"saving and compressing: {self.output_pdf}")
-            doc.save(
-                self.output_pdf,
-                garbage=4,
-                deflate=True,
-                deflate_images=True,
-                deflate_fonts=True,
-                use_objstms=1,
-            )
-            log_progress(
-                "pdf",
-                f"save complete in {time.monotonic() - started:.1f}s",
-            )
         finally:
             doc.close()
 

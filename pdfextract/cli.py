@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from time import monotonic
 from pathlib import Path
 
-from .config import OutputMode, RewritePolicy, WorkflowMode
+from .config import ExtractConfig, OutputMode, RewritePolicy, WorkflowMode, set_surya_env_defaults
 from .models import RunRequest
+from .progress import activity, log_progress, processor_notices
 
 
 def default_markdown_path(input_pdf: Path) -> Path:
@@ -26,44 +28,89 @@ def default_crops_dir(input_pdf: Path) -> Path:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    sample = Path("paper.pdf")
     parser = argparse.ArgumentParser(
         prog="pdf-extract",
-        description="Extract readable Markdown and/or write searchable OCR PDFs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Extract one PDF to Markdown. Docling reads the layout and text, and Surya\n"
+            "recognizes selected math regions. Both workflows require a CUDA/ROCm GPU.\n"
+            f"By default, {sample} produces {default_markdown_path(sample)} beside the input.\n"
+            "Results are written to files. Relative output paths use the working directory."
+        ),
+        epilog=(
+            "Examples:\n"
+            '  pdf-extract "My paper.pdf"\n'
+            "  pdf-extract paper.pdf --pages 2-5 --markdown-out excerpt.md\n"
+            "  pdf-extract paper.pdf --ocr-pdf --no-markdown --pdf-out searchable.pdf\n"
+            "  pdf-extract paper.pdf --force-surya --pages 1,3-5\n"
+            "  pdf-extract paper.pdf --debug --save-crops"
+        ),
     )
-    parser.add_argument("input_pdf", type=Path)
-    parser.add_argument(
-        "--ocr-pdf",
-        action="store_true",
-        help="Also write a searchable OCR PDF.",
+    parser.add_argument("input_pdf", metavar="PDF", type=Path, help="Path to an existing .pdf file.")
+
+    outputs = parser.add_argument_group("output files")
+    outputs.add_argument(
+        "--ocr-pdf", action="store_true",
+        help=f"Also write a searchable PDF (for {sample}: {default_ocr_pdf_path(sample)} beside the input).",
     )
-    parser.add_argument(
-        "--no-markdown",
-        action="store_true",
-        help="Do not write Markdown output.",
+    outputs.add_argument(
+        "--no-markdown", action="store_true",
+        help="Skip Markdown. Requires --ocr-pdf and cannot be combined with --markdown-out.",
     )
-    parser.add_argument("--markdown-out", type=Path)
-    parser.add_argument("--pdf-out", type=Path)
-    parser.add_argument("--json-out", type=Path, help="Optional structure/debug JSON output path.")
-    parser.add_argument("--save-crops", action="store_true", help="Save routed math crop PNGs for debugging.")
-    parser.add_argument("--crops-dir", type=Path, help="Directory for saved debug crop PNGs.")
-    parser.add_argument(
-        "--no-surya-math",
-        dest="run_surya_math",
-        action="store_false",
-        help="Do not run Surya on Docling-routed math crops.",
+    outputs.add_argument("--markdown-out", type=Path, metavar="FILE", help="Write Markdown to this path.")
+    outputs.add_argument(
+        "--pdf-out", type=Path, metavar="FILE",
+        help="Write a searchable PDF to this path, even without --ocr-pdf. Use a different path from the input.",
     )
-    parser.add_argument(
-        "--force-surya",
-        action="store_true",
-        help="Bypass Docling and run full-page Surya OCR for the whole document.",
-    )
-    parser.add_argument(
-        "--rewrite-policy",
-        choices=[item.value for item in RewritePolicy],
+    outputs.add_argument(
+        "--rewrite-policy", choices=[item.value for item in RewritePolicy],
         default=RewritePolicy.AUTO.value,
+        help=(
+            "For PDF output only (default: %(default)s). auto chooses per page based on existing images and text; "
+            "rasterize renders the page as an image and adds OCR text; replace-hidden replaces "
+            "invisible text; preserve keeps the existing text layer."
+        ),
     )
-    parser.add_argument("--pages", help="Optional one-based page/range selection.")
-    parser.add_argument("--debug", action="store_true")
+
+    workflow = parser.add_argument_group("workflow and pages")
+    workflow.add_argument(
+        "--pages", metavar="SELECTION",
+        help=(
+            "Default: all pages. Docling accepts one page (3) or one inclusive range (2-5), "
+            "numbered from 1. With --force-surya, lists also work (1,3-5). "
+            "PDF output retains the full document and processes only the selected pages for rewriting."
+        ),
+    )
+    workflow.add_argument(
+        "--no-surya-math", dest="run_surya_math", action="store_false",
+        help="Docling workflow only: skip Surya OCR on math regions. Regular Docling OCR stays enabled.",
+    )
+    workflow.add_argument(
+        "--force-surya", action="store_true",
+        help="Use Surya OCR on entire selected pages instead of the default Docling workflow.",
+    )
+
+    diagnostics = parser.add_argument_group("diagnostics")
+    diagnostics.add_argument(
+        "--json-out", type=Path, metavar="FILE",
+        help="Also write a JSON report (Docling structure and math routing, or full-page Surya predictions).",
+    )
+    diagnostics.add_argument(
+        "--debug", action="store_true",
+        help=(
+            f"Enable diagnostic output and write JSON (for {sample}: {default_json_path(sample)} "
+            "beside the input, unless --json-out is given). Includes extra layout records with Docling."
+        ),
+    )
+    diagnostics.add_argument(
+        "--save-crops", action="store_true",
+        help=f"Docling only: save selected math regions as PNGs (for {sample}: {default_crops_dir(sample)}/).",
+    )
+    diagnostics.add_argument(
+        "--crops-dir", type=Path, metavar="DIR",
+        help="Use this directory for --save-crops. The default is beside the input PDF.",
+    )
     return parser
 
 
@@ -123,14 +170,30 @@ def output_mode_from_args(args: argparse.Namespace) -> OutputMode:
 
 def run(request: RunRequest) -> int:
     validate_request(request)
-    if request.workflow is WorkflowMode.SURYA_FULL:
-        from .surya_pipeline import SuryaFullPagePipeline
+    started = monotonic()
+    log_progress("input", str(request.input_pdf))
+    full_page = request.workflow is WorkflowMode.SURYA_FULL
+    workflow = "Surya full-page OCR" if full_page else "Docling with math OCR"
+    outputs = {
+        OutputMode.MARKDOWN: "Markdown",
+        OutputMode.OCR_PDF: "searchable PDF",
+        OutputMode.BOTH: "Markdown and searchable PDF",
+    }
+    log_progress("mode", f"{workflow} · pages {request.pages or 'all'} · {outputs[request.output_mode]}")
+    config = ExtractConfig()
+    set_surya_env_defaults(config)
+    with activity("Initialize extraction runtime"):
+        if full_page:
+            from .surya_pipeline import SuryaFullPagePipeline
 
-        SuryaFullPagePipeline().run(request)
-    else:
-        from .docling_pipeline import DoclingHybridPipeline
+            pipeline = SuryaFullPagePipeline(config)
+        else:
+            from .docling_pipeline import DoclingHybridPipeline
 
-        DoclingHybridPipeline().run(request)
+            pipeline = DoclingHybridPipeline(config)
+    with processor_notices(request.debug):
+        pipeline.run(request)
+    log_progress("done", f"Finished in {monotonic() - started:.1f}s")
     return 0
 
 
