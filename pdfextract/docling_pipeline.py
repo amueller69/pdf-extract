@@ -403,6 +403,9 @@ def build_hybrid_markdown(doc: Any, candidates: list[dict[str, Any]]) -> str:
             continue
         chunks = []
         for item, _level in doc.iterate_items(page_no=page_no):
+            # Match Docling's Markdown exporter for items that span pages.
+            if item.prov and item.prov[0].page_no != page_no:
+                continue
             self_ref = str(getattr(item, "self_ref", ""))
             if self_ref in skipped_refs or item.label == DocItemLabel.FOOTNOTE:
                 continue
@@ -1209,7 +1212,9 @@ class DoclingHybridPipeline:
         options = PdfPipelineOptions()
         # Keep ROCm inference eager: Docling's compiled layout path requires
         # matching Python development headers for Triton's runtime helper.
-        options.layout_options.engine_options.compile_model = False
+        engine_options = getattr(options.layout_options, "engine_options", None)
+        if hasattr(engine_options, "compile_model"):
+            engine_options.compile_model = False
         options.do_ocr = docling.do_ocr
         options.do_table_structure = docling.do_tables
         options.do_formula_enrichment = docling.do_formulas
